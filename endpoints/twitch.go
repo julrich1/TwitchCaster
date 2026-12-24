@@ -105,6 +105,8 @@ type streamState struct {
 	FPS         string `json:"fps,omitempty"`
 	ViewerCount int    `json:"viewerCount,omitempty"`
 	Codec       string `json:"codec,omitempty"` // "h264", "av1", "hevc"
+	// AudioOffsetMs is filled in per request from the saved device setting.
+	AudioOffsetMs int `json:"audioOffsetMs"`
 }
 
 // streamSeq feeds streamState.Seq. The receiver treats any change as "new
@@ -1112,13 +1114,20 @@ func (t *TwitchEndpoint) CurrentStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing hlsID", http.StatusBadRequest)
 		return
 	}
+	var state streamState
 	currentStreamMu.Lock()
-	state, ok := currentStreams[hlsID]
+	current, ok := currentStreams[hlsID]
+	if ok {
+		state = *current
+	}
 	currentStreamMu.Unlock()
 	if !ok {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	// Read after the Seq: the offset is stored before Seq is bumped, so a new
+	// Seq never goes out with the old offset.
+	state.AudioOffsetMs = audioOffset(strings.ReplaceAll(hlsID, "-", "."))
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(state)
 }

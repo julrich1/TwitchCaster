@@ -20,6 +20,9 @@
   var ERROR_CLEAR_MS = 8000;
   var SEARCH_DEBOUNCE_MS = 350;  // typing settles before we bother Twitch
   var SEARCH_MIN_CHARS = 3;      // the server rejects anything shorter
+  var SYNC_STEP_MS = 50;
+  var SYNC_MAX_MS = 1000;        // matches maxAudioOffsetMs on the server
+  var SYNC_SEND_DELAY_MS = 700;  // each change rebuilds the TV's player; batch taps
   var ROOM_KEY = 'twitchcaster.room';
 
   var CAST_URL = document.body.dataset.castUrl || '/gui/cast/';
@@ -27,6 +30,9 @@
   var roomsEl = document.getElementById('rooms');
   var onairEl = document.getElementById('onair');
   var onairText = document.getElementById('onairText');
+  var syncEarlier = document.getElementById('syncEarlier');
+  var syncLater = document.getElementById('syncLater');
+  var syncValue = document.getElementById('syncValue');
   var stopBtn = document.getElementById('stopBtn');
   var finderEl = document.getElementById('finder');
   var finderInput = document.getElementById('finderInput');
@@ -44,6 +50,8 @@
   // card (or Stop) never lets a stale poll overwrite the newer state.
   var castGen = 0;
   var onAirByIP = {};   // device IP → login currently published for it
+  var offsetByIP = {};  // device IP → audio offset in ms (+ = audio later)
+  var syncTimers = {};  // device IP → pending save, so taps batch into one
   var lastProbeAt = 0;
   var errorTimer = null;
 
@@ -143,12 +151,57 @@
     where.textContent = room.dataset.name;
     onairText.appendChild(where);
     onairEl.hidden = false;
+    renderSync();
+  }
+
+  /* ── audio sync ──────────────────────────────────────────────── */
+
+  function renderSync(error) {
+    var room = selectedRoom();
+    var ms = (room && offsetByIP[room.dataset.ip]) || 0;
+    syncValue.textContent = error || (ms
+      ? 'Audio ' + Math.abs(ms) + ' ms ' + (ms > 0 ? 'later' : 'earlier') + ' · reset'
+      : 'Audio sync: default');
+    syncEarlier.disabled = ms <= -SYNC_MAX_MS;
+    syncLater.disabled = ms >= SYNC_MAX_MS;
+  }
+
+  function setSync(ms) {
+    var room = selectedRoom();
+    if (!room) return;
+    var ip = room.dataset.ip;
+    offsetByIP[ip] = Math.max(-SYNC_MAX_MS, Math.min(SYNC_MAX_MS, ms));
+    renderSync();
+    clearTimeout(syncTimers[ip]);
+    syncTimers[ip] = setTimeout(function () {
+      fetch('/gui/av-sync/' + encodeURIComponent(ip), {
+        method: 'POST',
+        body: new URLSearchParams({ ms: offsetByIP[ip] })
+      }).then(function (res) {
+        if (!res.ok) throw new Error('sync ' + res.status);
+        delete syncTimers[ip];
+      }).catch(function () {
+        delete syncTimers[ip];
+        if (selectedRoom() === room) renderSync('Couldn’t change audio sync');
+      });
+    }, SYNC_SEND_DELAY_MS);
+  }
+
+  function nudgeSync(delta) {
+    var room = selectedRoom();
+    if (room) setSync((offsetByIP[room.dataset.ip] || 0) + delta);
+  }
+
+  // Don't let a poll overwrite a value the user is still tapping in.
+  function noteOffset(ip, stream) {
+    if (!syncTimers[ip]) offsetByIP[ip] = stream.audioOffsetMs || 0;
   }
 
   function probeRooms() {
     lastProbeAt = Date.now();
     return Promise.all(roomButtons().map(function (b) {
       return currentStream(b.dataset.ip).then(function (s) {
+        if (s) noteOffset(b.dataset.ip, s);
         if (s && s.login) onAirByIP[b.dataset.ip] = s.login;
         else delete onAirByIP[b.dataset.ip];
       });
@@ -239,6 +292,7 @@
         if (s && s.login === login && (!before || s.seq > before.seq)) {
           buzz([12, 55, 12]);
           onAirByIP[ip] = login;
+          noteOffset(ip, s);
           document.querySelectorAll('.grid').forEach(function (g) { g.classList.remove('is-transmitting'); });
           if (card) setCardState(card, null, '');
           else setManualStatus('');
@@ -580,6 +634,9 @@
   });
 
   stopBtn.addEventListener('click', stopCast);
+  syncEarlier.addEventListener('click', function () { nudgeSync(-SYNC_STEP_MS); });
+  syncLater.addEventListener('click', function () { nudgeSync(SYNC_STEP_MS); });
+  syncValue.addEventListener('click', function () { setSync(0); });
   refreshBtn.addEventListener('click', function () { refreshList(); });
   finderToggle.addEventListener('click', function () { toggleFinder(finderEl.hidden); });
   finderClear.addEventListener('click', function () { toggleFinder(false); });

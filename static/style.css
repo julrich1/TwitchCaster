@@ -268,7 +268,8 @@ button { font: inherit; color: inherit; }
 .onair {
   display: flex;
   align-items: center;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
   padding: 9px var(--pad-x);
   background: var(--purple-wash);
   border-top: 1px solid var(--line);
@@ -313,6 +314,20 @@ button { font: inherit; color: inherit; }
   cursor: pointer;
 }
 .stop:hover { border-color: var(--live); color: var(--live); }
+
+.avsync { display: flex; align-items: center; gap: 8px; flex: 1 0 100%; }
+.avsync-btn,
+.avsync-value {
+  height: 34px;
+  background: transparent;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.avsync-btn { flex: none; width: 48px; font-size: 18px; line-height: 1; }
+.avsync-value { flex: 1; border-color: transparent; color: var(--text-dim); font-size: 13px; }
+.avsync-btn:hover { border-color: var(--purple); }
+.avsync-btn:disabled { opacity: .4; cursor: default; }
 
 .dot {
   width: 6px; height: 6px;

@@ -450,6 +450,9 @@
     var playbackFailsafeTimer = null;
     var lastAppendAt = 0;  // ms timestamp of the last successful segment append
     var lastFetchAt = 0;   // ms timestamp of the last freshly-fetched segment
+    var audioOffsetMs = 0; // >0 plays audio later, <0 plays it earlier
+    var initTracks = null; // track id → {type, timescale}, from the init segment
+    var resumeAt = -1;     // playhead to return to after a sync-change rebuild
 
     function resetPlayer() {
       hlsGen++;
@@ -468,6 +471,8 @@
       playbackStarted = false;
       lastAppendAt = 0;
       lastFetchAt = 0;
+      initTracks = null;
+      resumeAt = -1;
       video.src = '';
     }
 
@@ -490,8 +495,71 @@
       if (video.buffered.length && video.currentTime < video.buffered.start(0)) {
         try { video.currentTime = video.buffered.start(0); } catch(e) {}
       }
+      for (var i = 0; i < video.buffered.length; i++) {
+        if (resumeAt >= video.buffered.start(i) && resumeAt < video.buffered.end(i)) {
+          try { video.currentTime = resumeAt; } catch(e) {}
+        }
+      }
+      resumeAt = -1;
       var p = video.play();
       if (p && p.catch) p.catch(function() {});
+    }
+
+    // ── A/V sync offset ─────────────────────────────────────────────────────
+    // Audio and video are muxed into one SourceBuffer, so timestampOffset can't
+    // move them apart. Instead one track's decode time (tfdt) is rewritten in
+    // each fragment. Offsets are only ever added — a negative audio offset
+    // delays video — so times near the start can't go below zero.
+
+    // Calls visit(type, bodyStart, bodyEnd, view) for each MP4 box in a range.
+    function eachBox(bytes, start, end, visit) {
+      var view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      while (start + 8 <= end) {
+        var size = view.getUint32(start), header = 8;
+        if (size === 1 && start + 16 <= end) {
+          size = view.getUint32(start + 8) * 4294967296 + view.getUint32(start + 12);
+          header = 16;
+        }
+        if (size < header) return;
+        var type = String.fromCharCode(bytes[start + 4], bytes[start + 5], bytes[start + 6], bytes[start + 7]);
+        visit(type, start + header, Math.min(start + size, end), view);
+        start += size;
+      }
+    }
+
+    function parseInitTracks(bytes) {
+      var tracks = {}, id = 0;
+      function walk(start, end) {
+        eachBox(bytes, start, end, function(type, p, q, view) {
+          if (type === 'moov' || type === 'trak' || type === 'mdia') walk(p, q);
+          else if (type === 'tkhd') { id = view.getUint32(p + (bytes[p] ? 20 : 12)); tracks[id] = {}; }
+          else if (type === 'mdhd') tracks[id].timescale = view.getUint32(p + (bytes[p] ? 20 : 12));
+          else if (type === 'hdlr') tracks[id].type = String.fromCharCode(bytes[p + 8], bytes[p + 9], bytes[p + 10], bytes[p + 11]);
+        });
+      }
+      walk(0, bytes.length);
+      return tracks;
+    }
+
+    function shiftFragment(bytes, tracks, offsetMs) {
+      if (!offsetMs || !tracks) return;
+      var target = offsetMs > 0 ? 'soun' : 'vide';
+      var seconds = Math.abs(offsetMs) / 1000;
+      var track = null;
+      function walk(start, end) {
+        eachBox(bytes, start, end, function(type, p, q, view) {
+          if (type === 'moof' || type === 'traf') walk(p, q);
+          else if (type === 'tfhd') track = tracks[view.getUint32(p + 4)];
+          else if (type === 'tfdt' && track && track.type === target) {
+            var delta = Math.round(seconds * track.timescale);
+            var low = p + (bytes[p] ? 8 : 4);  // version 1 is 64-bit
+            var sum = view.getUint32(low) + delta;
+            view.setUint32(low, sum % 4294967296);
+            if (bytes[p] && sum >= 4294967296) view.setUint32(p + 4, view.getUint32(p + 4) + 1);
+          }
+        });
+      }
+      walk(0, bytes.length);
     }
 
     function drainQueue() {
@@ -629,6 +697,8 @@
           if (r.buf) {
             seenSequences.add(r.seq);
             delete segFetchFails[r.seq];
+            try { shiftFragment(r.buf, initTracks, audioOffsetMs); }
+            catch(e) { reportError('audio offset failed: ' + e); }
             appendQueue.push(r.buf);
             lastFetchAt = Date.now();
           } else {
@@ -684,7 +754,10 @@
             return fetch(mapURI)
               .then(function(r) { return r.arrayBuffer(); })
               .then(function(buf) {
-                appendQueue.unshift(new Uint8Array(buf));
+                var init = new Uint8Array(buf);
+                try { initTracks = parseInitTracks(init); }
+                catch(e) { reportError('init parse failed: ' + e); }
+                appendQueue.unshift(init);
                 drainQueue();
                 return segments;
               });
@@ -751,7 +824,13 @@
       setViewerCount(data.viewerCount || 0);
       updateMetaStreamer();
 
+      // A sync change rebuilds the player on the same timeline, so pick up at
+      // the current playhead rather than replaying the buffered backlog.
+      var newOffset = data.audioOffsetMs || 0;
+      var resume = playbackStarted && newOffset !== audioOffsetMs ? video.currentTime : -1;
+      audioOffsetMs = newOffset;
       startHLS(data.url, data.codec);
+      resumeAt = resume;
       startStreamInfoPolling();
       startHeartbeat();
       startStallWatch();

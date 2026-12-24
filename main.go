@@ -27,6 +27,7 @@ func main() {
 	authEndpoint := endpoints.NewAuthEndpoint(config, authManager)
 	adminEndpoint := endpoints.NewAdminEndpoint(tokenMonitor)
 	pwaEndpoint := endpoints.NewPWAEndpoint(config.Settings.ChannelListURL)
+	endpoints.LoadAudioOffsets()
 	session := endpoints.NewSessionAuth(config.Settings.AdminPassword)
 
 	// Endpoints the Chromecast receiver fetches stay unauthenticated; the
@@ -55,6 +56,7 @@ func main() {
 	http.HandleFunc(config.Settings.ChannelListURL, session.Protect(twitchEndpoint.TwitchChannelList))
 	http.HandleFunc("/gui/search", session.Protect(twitchEndpoint.SearchChannels))
 	http.HandleFunc(config.Settings.CastURL, session.Protect(twitchEndpoint.CastTwitch))
+	http.HandleFunc("/gui/av-sync/", session.Protect(twitchEndpoint.SetAudioOffset))
 	http.HandleFunc("/stop-cast/", twitchEndpoint.StopCast)
 	http.HandleFunc("/stop-cast", twitchEndpoint.StopCast)
 	http.HandleFunc("/stream-info/", twitchEndpoint.StreamInfo)

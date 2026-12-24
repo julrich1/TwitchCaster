@@ -17,6 +17,13 @@ plain HTTP, but Chrome only offers installation on a secure origin), then use
 Chrome's ⋮ menu → **Add to Home screen** / **Install app**. Android builds a WebAPK
 from it: its own launcher icon, no browser chrome, and no address bar.
 
+### Adjusting audio sync
+
+While something is on air, the − / + buttons under the room name move the audio
+50 ms earlier or later (up to 1 second); tap the value to reset. The TV rebuffers
+briefly on each change. The setting is saved per room in `av-sync.json` next to
+the executable, and only applies to devices using the custom receiver.
+
 ### Prerequisites
 
 This project will require Streamlink (https://streamlink.github.io/) to be installed and in your PATH
