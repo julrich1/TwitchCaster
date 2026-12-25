@@ -315,17 +315,33 @@ button { font: inherit; color: inherit; }
 }
 .stop:hover { border-color: var(--live); color: var(--live); }
 
+/* Audio sync is set once and forgotten, so it stays folded behind this toggle.
+   The dot marks a room that has a saved offset. */
+.sync-toggle { position: relative; background: transparent; }
+.sync-toggle.has-offset { color: var(--purple-lift); }
+.sync-toggle.has-offset::after {
+  content: "";
+  position: absolute;
+  top: -3px; right: -3px;
+  width: 8px; height: 8px;
+  border-radius: 50%;
+  background: var(--purple-lift);
+}
+
 .avsync { display: flex; align-items: center; gap: 8px; flex: 1 0 100%; }
 .avsync-btn,
-.avsync-value {
-  height: 34px;
+.avsync-reset {
+  height: 40px;
   background: transparent;
   border: 1px solid var(--line-strong);
   border-radius: 999px;
   cursor: pointer;
 }
 .avsync-btn { flex: none; width: 48px; font-size: 18px; line-height: 1; }
-.avsync-value { flex: 1; border-color: transparent; color: var(--text-dim); font-size: 13px; }
+.avsync-value { flex: 1; text-align: center; color: var(--text); font-size: 13px; }
+.avsync-reset { flex: none; padding: 0 12px; border-color: transparent; color: var(--text-dim); font-size: 13px; }
+.avsync-reset:hover { color: var(--text); }
+.avsync-reset:disabled { opacity: .4; cursor: default; }
 .avsync-btn:hover { border-color: var(--purple); }
 .avsync-btn:disabled { opacity: .4; cursor: default; }
 

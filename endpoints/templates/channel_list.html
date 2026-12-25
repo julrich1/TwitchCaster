@@ -58,11 +58,16 @@
   <div class="onair" id="onair" hidden>
     <span class="onair-tag"><i class="dot" aria-hidden="true"></i>On air</span>
     <span class="onair-text" id="onairText"></span>
+    <button type="button" class="icon-btn sync-toggle" id="syncToggle" aria-expanded="false" aria-controls="syncPanel" title="Audio sync">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h8M18 7h2M4 17h2M12 17h8"/><circle cx="15" cy="7" r="2.6"/><circle cx="9" cy="17" r="2.6"/></svg>
+      <span class="sr-only" id="syncToggleLabel">Audio sync</span>
+    </button>
     <button type="button" class="stop" id="stopBtn">Stop</button>
-    <div class="avsync" role="group" aria-label="Audio sync">
+    <div class="avsync" id="syncPanel" role="group" aria-label="Audio sync" hidden>
       <button type="button" class="avsync-btn" id="syncEarlier" aria-label="Play audio 50 milliseconds earlier">−</button>
-      <button type="button" class="avsync-value" id="syncValue" title="Reset audio sync" aria-live="polite"></button>
+      <span class="avsync-value" id="syncValue" aria-live="polite"></span>
       <button type="button" class="avsync-btn" id="syncLater" aria-label="Play audio 50 milliseconds later">+</button>
+      <button type="button" class="avsync-reset" id="syncReset">Reset</button>
     </div>
   </div>
 </header>

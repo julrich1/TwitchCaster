@@ -30,6 +30,10 @@
   var roomsEl = document.getElementById('rooms');
   var onairEl = document.getElementById('onair');
   var onairText = document.getElementById('onairText');
+  var syncToggle = document.getElementById('syncToggle');
+  var syncToggleLabel = document.getElementById('syncToggleLabel');
+  var syncPanel = document.getElementById('syncPanel');
+  var syncReset = document.getElementById('syncReset');
   var syncEarlier = document.getElementById('syncEarlier');
   var syncLater = document.getElementById('syncLater');
   var syncValue = document.getElementById('syncValue');
@@ -88,6 +92,7 @@
   function selectRoom(btn) {
     roomButtons().forEach(function (b) { b.setAttribute('aria-checked', String(b === btn)); });
     try { localStorage.setItem(ROOM_KEY, btn.dataset.id); } catch (e) { /* private mode */ }
+    openSync(false);
     clearTransmitStates();
     syncCastUI();
     applyFilter();
@@ -141,6 +146,7 @@
 
     if (!login || !room) {
       onairEl.hidden = true;
+      openSync(false);
       return;
     }
     var card = cards().filter(function (c) { return c.dataset.login === login; })[0];
@@ -155,12 +161,19 @@
 
   /* ── audio sync ──────────────────────────────────────────────── */
 
+  function openSync(open) {
+    syncPanel.hidden = !open;
+    syncToggle.setAttribute('aria-expanded', String(open));
+  }
+
   function renderSync(error) {
     var room = selectedRoom();
     var ms = (room && offsetByID[room.dataset.id]) || 0;
-    syncValue.textContent = error || (ms
-      ? 'Audio ' + Math.abs(ms) + ' ms ' + (ms > 0 ? 'later' : 'earlier') + ' · reset'
-      : 'Audio sync: default');
+    var offset = ms ? Math.abs(ms) + ' ms ' + (ms > 0 ? 'later' : 'earlier') : '';
+    syncValue.textContent = error || (offset ? 'Audio ' + offset : 'Audio sync: default');
+    syncToggle.classList.toggle('has-offset', !!ms);
+    syncToggleLabel.textContent = 'Audio sync' + (offset ? ', ' + offset : '');
+    syncReset.disabled = !ms;
     syncEarlier.disabled = ms <= -SYNC_MAX_MS;
     syncLater.disabled = ms >= SYNC_MAX_MS;
   }
@@ -181,7 +194,10 @@
         delete syncTimers[id];
       }).catch(function () {
         delete syncTimers[id];
-        if (selectedRoom() === room) renderSync('Couldn’t change audio sync');
+        if (selectedRoom() === room) {
+          renderSync('Couldn’t change audio sync');
+          openSync(true);
+        }
       });
     }, SYNC_SEND_DELAY_MS);
   }
@@ -635,7 +651,8 @@
   stopBtn.addEventListener('click', stopCast);
   syncEarlier.addEventListener('click', function () { nudgeSync(-SYNC_STEP_MS); });
   syncLater.addEventListener('click', function () { nudgeSync(SYNC_STEP_MS); });
-  syncValue.addEventListener('click', function () { setSync(0); });
+  syncToggle.addEventListener('click', function () { openSync(syncPanel.hidden); });
+  syncReset.addEventListener('click', function () { setSync(0); });
   refreshBtn.addEventListener('click', function () { refreshList(); });
   finderToggle.addEventListener('click', function () { toggleFinder(finderEl.hidden); });
   finderClear.addEventListener('click', function () { toggleFinder(false); });
