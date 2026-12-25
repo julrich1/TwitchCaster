@@ -11,13 +11,13 @@
   "chromecasts": [
     {
       "name": "Living Room",
-      "ipAddress": "192.168.1.1",
+      "castName": "Living Room TV",
       "qualityMax": "best",
       "receiverAppId": "YOUR_RECEIVER_APP_ID"
     },
     {
       "name": "Office",
-      "ipAddress": "192.168.1.2",
+      "castName": "Office TV",
       "qualityMax": "best"
     }
   ]

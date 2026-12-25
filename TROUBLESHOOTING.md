@@ -70,7 +70,7 @@ of `endpoints/twitch.go`; `GAP_STALL_MS`, `MAX_GAP_JUMP_S`, `STALL_POLL_MS`,
 Gap jumps (the common case now — a recovery, logged as it happens):
 
 ```
-[192.168.1.233] receiver: gap-jump 2177.6s -> 2178.72s (gap 0.62s)
+[livingroom] receiver: gap-jump 2177.6s -> 2178.72s (gap 0.62s)
 ```
 
 A run of these is the fingerprint of upstream discontinuities. Watch their size
@@ -79,13 +79,13 @@ and frequency; a sudden burst tends to line up with an ad break or reconnect.
 Thrown errors (reported by the receiver, logged as they arrive):
 
 ```
-[192.168.1.233] receiver error: appendBuffer failed: QuotaExceededError ...
+[livingroom] receiver error: appendBuffer failed: QuotaExceededError ...
 ```
 
 A detected stall (logged at the moment of the freeze, with the full snapshot):
 
 ```
-[192.168.1.233] playback frozen 16s at t=142.0s with fresh segments — forcing receiver rebuild —
+[livingroom] playback frozen 16s at t=142.0s with fresh segments — forcing receiver rebuild —
   readyState=2 netState=2 bufferAhead=0.0s bufferedEnd=142.0s gapAhead=false
   queue=0 appending=false ms=open lastAppend=14.8s lastFetch=14.9s
 ```
@@ -93,7 +93,7 @@ A detected stall (logged at the moment of the freeze, with the full snapshot):
 A frozen playhead with a stale feed (pipeline problem, no rebuild):
 
 ```
-[192.168.1.233] playback frozen 16s at t=142.0s but newest segment is 40s old —
+[livingroom] playback frozen 16s at t=142.0s but newest segment is 40s old —
   pipeline stall, not rebuilding receiver — <snapshot>
 ```
 

@@ -65,11 +65,17 @@ func validateConfig(config *models.Configuration) {
 		log.Fatalln("Error in " + configFileName + ", missing at least one chromecast")
 	}
 
+	ids := make(map[string]bool)
 	for i, chromecast := range config.Chromecasts {
-		if chromecast.IPAddress == "" ||
+		if chromecast.CastName == "" ||
 			chromecast.Name == "" ||
 			chromecast.QualityMax == "" {
-			log.Fatalln("Error in " + configFileName + ", Chromecast #" + strconv.Itoa(i) + " missing required settings")
+			log.Fatalln("Error in " + configFileName + ", Chromecast #" + strconv.Itoa(i) + " missing required settings (name, castName, qualityMax)")
 		}
+		id := chromecast.ID()
+		if id == "" || ids[id] {
+			log.Fatalln("Error in " + configFileName + ", Chromecast name \"" + chromecast.Name + "\" must be unique and contain letters or digits")
+		}
+		ids[id] = true
 	}
 }

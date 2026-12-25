@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"twitch-caster/auth"
+	"twitch-caster/cast"
 	"twitch-caster/config"
 	"twitch-caster/endpoints"
 )
@@ -28,6 +29,7 @@ func main() {
 	adminEndpoint := endpoints.NewAdminEndpoint(tokenMonitor)
 	pwaEndpoint := endpoints.NewPWAEndpoint(config.Settings.ChannelListURL)
 	endpoints.LoadAudioOffsets()
+	cast.StartDiscovery()
 	session := endpoints.NewSessionAuth(config.Settings.AdminPassword)
 
 	// Endpoints the Chromecast receiver fetches stay unauthenticated; the

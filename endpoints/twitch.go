@@ -71,22 +71,22 @@ type streamProxy struct {
 
 var (
 	streamProxyMu sync.Mutex
-	streamProxies = make(map[string]*streamProxy) // keyed by Chromecast IP
+	streamProxies = make(map[string]*streamProxy) // keyed by device ID
 
 	hlsAccessMu   sync.Mutex
-	hlsLastAccess = make(map[string]time.Time) // keyed by Chromecast IP
+	hlsLastAccess = make(map[string]time.Time) // keyed by device ID
 
 	castGenMu sync.Mutex
-	castGens  = make(map[string]uint64) // keyed by Chromecast IP
+	castGens  = make(map[string]uint64) // keyed by device ID
 
 	currentStreamMu sync.Mutex
-	currentStreams  = make(map[string]*streamState) // keyed by hlsID
+	currentStreams  = make(map[string]*streamState) // keyed by device ID
 
 	sessionMu  sync.Mutex
-	sessionMap = make(map[string]string) // Cast sessionID → hlsID
+	sessionMap = make(map[string]string) // Cast sessionID → device ID
 
 	heartbeatMu sync.Mutex
-	heartbeats  = make(map[string]*hbState) // keyed by hlsID
+	heartbeats  = make(map[string]*hbState) // keyed by device ID
 )
 
 // hbState tracks receiver playback progress between heartbeats so we can detect
@@ -118,24 +118,23 @@ func nextStreamSeq() uint64 {
 	return streamSeq.Add(1)
 }
 
-func bumpCastGen(ip string) uint64 {
+func bumpCastGen(deviceID string) uint64 {
 	castGenMu.Lock()
 	defer castGenMu.Unlock()
-	castGens[ip]++
-	return castGens[ip]
+	castGens[deviceID]++
+	return castGens[deviceID]
 }
 
-func isCastGenCurrent(ip string, gen uint64) bool {
+func isCastGenCurrent(deviceID string, gen uint64) bool {
 	castGenMu.Lock()
 	defer castGenMu.Unlock()
-	return castGens[ip] == gen
+	return castGens[deviceID] == gen
 }
 
-// RecordHLSAccess notes that the given hlsID (e.g. "192-168-1-233") was just served.
-func RecordHLSAccess(hlsID string) {
-	ip := strings.ReplaceAll(hlsID, "-", ".")
+// RecordHLSAccess notes that the given deviceID (e.g. "livingroom") was just served.
+func RecordHLSAccess(deviceID string) {
 	hlsAccessMu.Lock()
-	hlsLastAccess[ip] = time.Now()
+	hlsLastAccess[deviceID] = time.Now()
 	hlsAccessMu.Unlock()
 }
 
@@ -165,35 +164,33 @@ func NewTwitchEndpoint(config models.Configuration, authManager *auth.Manager, t
 func (t *TwitchEndpoint) CastTwitch(w http.ResponseWriter, r *http.Request) {
 	var pathParams = strings.Split(r.URL.Path, "/")
 	if len(pathParams) < 2 {
-		http.Error(w, "expected /gui/cast/{streamer}/{deviceIP}", http.StatusBadRequest)
+		http.Error(w, "expected /gui/cast/{streamer}/{deviceID}", http.StatusBadRequest)
 		return
 	}
-	var ipAddress = pathParams[len(pathParams)-1]
+	var deviceID = pathParams[len(pathParams)-1]
 	var streamID = pathParams[len(pathParams)-2]
 
-	if streamID == "" || ipAddress == "" {
-		http.Error(w, "expected /gui/cast/{streamer}/{deviceIP}", http.StatusBadRequest)
+	if streamID == "" || deviceID == "" {
+		http.Error(w, "expected /gui/cast/{streamer}/{deviceID}", http.StatusBadRequest)
 		return
 	}
 
-	var quality, appID, deviceName string
+	var device models.Chromecast
 	for _, chromecast := range t.chromecasts {
-		if chromecast.IPAddress == ipAddress {
-			quality = chromecast.QualityMax
-			appID = chromecast.ReceiverAppID
-			deviceName = chromecast.Name
+		if chromecast.ID() == deviceID {
+			device = chromecast
 		}
 	}
 
-	if quality == "" {
-		log.Printf("Cast request: unknown device %s", ipAddress)
-		http.Error(w, "unknown device "+ipAddress, http.StatusNotFound)
+	if device.Name == "" {
+		log.Printf("Cast request: unknown device %s", deviceID)
+		http.Error(w, "unknown device "+deviceID, http.StatusNotFound)
 		return
 	}
 
-	log.Printf("Cast request: %s → %s (%s)\n", streamID, deviceName, ipAddress)
+	log.Printf("Cast request: %s → %s (%s)\n", streamID, device.Name, deviceID)
 
-	gen := bumpCastGen(ipAddress)
+	gen := bumpCastGen(deviceID)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
@@ -202,8 +199,8 @@ func (t *TwitchEndpoint) CastTwitch(w http.ResponseWriter, r *http.Request) {
 		// Metadata is fetched inside proxyAndCast, concurrently with the
 		// proxy/app startup, so it stays off the casting critical path.
 		meta := &cast.MediaMeta{Login: streamID}
-		if err := t.proxyAndCast(streamID, quality, appID, ipAddress, meta, gen); err != nil {
-			log.Printf("Error casting %s to %s: %v\n", streamID, ipAddress, err)
+		if err := t.proxyAndCast(streamID, device, meta, gen); err != nil {
+			log.Printf("Error casting %s to %s: %v\n", streamID, deviceID, err)
 		}
 	}()
 }
@@ -224,22 +221,22 @@ func (t *TwitchEndpoint) fetchMetaInto(meta *cast.MediaMeta, streamID string) {
 //   - Default receiver, direct H264 HLS (non-CMAF): cast directly.
 //   - Default receiver, CMAF: HLS file proxy (mpegTS repack via ffmpeg).
 //   - Fallback: streamlink HTTP proxy delivering raw fMP4 as video/mp4.
-func (t *TwitchEndpoint) proxyAndCast(streamID, quality, appID, ipAddress string, meta *cast.MediaMeta, gen uint64) error {
-	qualityArg := streamlinkQualityArg(quality)
+func (t *TwitchEndpoint) proxyAndCast(streamID string, device models.Chromecast, meta *cast.MediaMeta, gen uint64) error {
+	deviceID, appID := device.ID(), device.ReceiverAppID
+	qualityArg := streamlinkQualityArg(device.QualityMax)
 	customReceiver := appID != "" && appID != "CC1AD845"
 
 	if customReceiver {
-		// Pre-compute the cast URL — derived from device IP, no network calls needed.
-		hlsID := strings.ReplaceAll(ipAddress, ".", "-")
+		// Pre-compute the cast URL — derived from the device ID, no network calls needed.
 		var castURL string
 		if t.serverBaseURL != "" {
-			castURL = fmt.Sprintf("%s/hls-files/%s/index.m3u8", t.serverBaseURL, hlsID)
+			castURL = fmt.Sprintf("%s/hls-files/%s/index.m3u8", t.serverBaseURL, deviceID)
 		} else {
 			localIP, err := getLocalIP()
 			if err != nil {
 				return err
 			}
-			castURL = fmt.Sprintf("http://%s:%d/hls-files/%s/index.m3u8", localIP, t.serverPort, hlsID)
+			castURL = fmt.Sprintf("http://%s:%d/hls-files/%s/index.m3u8", localIP, t.serverPort, deviceID)
 		}
 
 		// recoverStream restarts the pipeline after an unexpected streamlink
@@ -248,31 +245,31 @@ func (t *TwitchEndpoint) proxyAndCast(streamID, quality, appID, ipAddress string
 		// ≥healthyRunReset resets the counter (see the exit watcher).
 		var recoverStream func(attempt int)
 		recoverStream = func(attempt int) {
-			if !isCastGenCurrent(ipAddress, gen) {
+			if !isCastGenCurrent(deviceID, gen) {
 				return
 			}
 			if attempt > maxRecoveryAttempts {
-				log.Printf("[%s] giving up on %s after %d recovery attempts", ipAddress, streamID, maxRecoveryAttempts)
-				clearStreamState(hlsID)
+				log.Printf("[%s] giving up on %s after %d recovery attempts", deviceID, streamID, maxRecoveryAttempts)
+				clearStreamState(deviceID)
 				return
 			}
-			log.Printf("[%s] recovering stream %s (attempt %d/%d)", ipAddress, streamID, attempt, maxRecoveryAttempts)
-			proxyQuality, err := startDeviceHLSProxy(streamID, qualityArg, ipAddress, gen, hlsProxyOpts{
+			log.Printf("[%s] recovering stream %s (attempt %d/%d)", deviceID, streamID, attempt, maxRecoveryAttempts)
+			proxyQuality, err := startDeviceHLSProxy(streamID, qualityArg, deviceID, gen, hlsProxyOpts{
 				minSegments:      customReceiverMinSegments,
 				attempt:          attempt,
 				onUnexpectedExit: recoverStream,
 			})
 			if err != nil {
-				log.Printf("[%s] recovery attempt %d for %s failed: %v", ipAddress, attempt, streamID, err)
-				if !isCastGenCurrent(ipAddress, gen) {
+				log.Printf("[%s] recovery attempt %d for %s failed: %v", deviceID, attempt, streamID, err)
+				if !isCastGenCurrent(deviceID, gen) {
 					return
 				}
 				time.Sleep(recoveryRetryDelay)
 				recoverStream(attempt + 1)
 				return
 			}
-			publishStreamState(hlsID, castURL, ipAddress, proxyQuality, meta)
-			log.Printf("[%s] stream %s recovered", ipAddress, streamID)
+			publishStreamState(deviceID, castURL, proxyQuality, meta)
+			log.Printf("[%s] stream %s recovered", deviceID, streamID)
 		}
 
 		// Start proxy, Chromecast app launch, and metadata fetch concurrently.
@@ -284,7 +281,7 @@ func (t *TwitchEndpoint) proxyAndCast(streamID, quality, appID, ipAddress string
 		go func() {
 			defer wg.Done()
 			// attempt 0 = fresh cast, so the first recovery is attempt 1/3.
-			proxyQuality, proxyErr = startDeviceHLSProxy(streamID, qualityArg, ipAddress, gen, hlsProxyOpts{
+			proxyQuality, proxyErr = startDeviceHLSProxy(streamID, qualityArg, deviceID, gen, hlsProxyOpts{
 				minSegments:      customReceiverMinSegments,
 				attempt:          0,
 				onUnexpectedExit: recoverStream,
@@ -292,7 +289,7 @@ func (t *TwitchEndpoint) proxyAndCast(streamID, quality, appID, ipAddress string
 		}()
 		go func() {
 			defer wg.Done()
-			session, launchErr = cast.LaunchApp(ipAddress, appID)
+			session, launchErr = cast.LaunchApp(device.CastName, appID)
 		}()
 		go func() {
 			defer wg.Done()
@@ -307,21 +304,21 @@ func (t *TwitchEndpoint) proxyAndCast(streamID, quality, appID, ipAddress string
 			return proxyErr
 		}
 		if launchErr != nil {
-			killProxy(ipAddress)
+			killProxy(deviceID)
 			return launchErr
 		}
 		// Abort if a newer cast request has already taken over this device.
-		if !isCastGenCurrent(ipAddress, gen) {
+		if !isCastGenCurrent(deviceID, gen) {
 			session.Close()
 			return nil
 		}
-		publishStreamState(hlsID, castURL, ipAddress, proxyQuality, meta)
+		publishStreamState(deviceID, castURL, proxyQuality, meta)
 		if session.SessionID != "" {
 			sessionMu.Lock()
-			sessionMap[session.SessionID] = hlsID
+			sessionMap[session.SessionID] = deviceID
 			sessionMu.Unlock()
 		}
-		log.Printf("[%s] Casting %s via HLS file proxy (custom receiver, session=%s)\n", ipAddress, streamID, session.SessionID)
+		log.Printf("[%s] Casting %s via HLS file proxy (custom receiver, session=%s)\n", deviceID, streamID, session.SessionID)
 		session.Close()
 		return nil
 	}
@@ -334,44 +331,44 @@ func (t *TwitchEndpoint) proxyAndCast(streamID, quality, appID, ipAddress string
 		}
 		cmaf, _ := isCMAFManifest(hlsURL)
 		if !cmaf {
-			killProxy(ipAddress)
-			log.Printf("[%s] Casting %s via direct HLS [%s]\n", ipAddress, streamID, resolvedQuality)
-			return cast.URL(hlsURL, ipAddress, "application/x-mpegURL", "LIVE", appID, meta)
+			killProxy(deviceID)
+			log.Printf("[%s] Casting %s via direct HLS [%s]\n", deviceID, streamID, resolvedQuality)
+			return cast.URL(hlsURL, device.CastName, "application/x-mpegURL", "LIVE", appID, meta)
 		}
-		if _, err := startDeviceHLSProxy(streamID, qualityArg, ipAddress, gen, hlsProxyOpts{minSegments: defaultReceiverMinSegments}); err != nil {
+		if _, err := startDeviceHLSProxy(streamID, qualityArg, deviceID, gen, hlsProxyOpts{minSegments: defaultReceiverMinSegments}); err != nil {
 			return err
 		}
 		localIP, err := getLocalIP()
 		if err != nil {
-			killProxy(ipAddress)
+			killProxy(deviceID)
 			return err
 		}
-		castURL := fmt.Sprintf("http://%s:%d/hls-files/%s/index.m3u8", localIP, t.serverPort, strings.ReplaceAll(ipAddress, ".", "-"))
-		log.Printf("[%s] Casting %s via HLS file proxy [%s]\n", ipAddress, streamID, resolvedQuality)
-		return cast.URL(castURL, ipAddress, "application/x-mpegURL", "LIVE", appID, meta)
+		castURL := fmt.Sprintf("http://%s:%d/hls-files/%s/index.m3u8", localIP, t.serverPort, deviceID)
+		log.Printf("[%s] Casting %s via HLS file proxy [%s]\n", deviceID, streamID, resolvedQuality)
+		return cast.URL(castURL, device.CastName, "application/x-mpegURL", "LIVE", appID, meta)
 	}
 
-	if _, err := startDeviceProxy(streamID, qualityArg, ipAddress); err != nil {
+	if _, err := startDeviceProxy(streamID, qualityArg, deviceID); err != nil {
 		return err
 	}
 	localIP, err := getLocalIP()
 	if err != nil {
-		killProxy(ipAddress)
+		killProxy(deviceID)
 		return err
 	}
-	streamURL := fmt.Sprintf("http://%s:%d/stream/%s", localIP, t.serverPort, ipAddress)
-	log.Printf("[%s] Casting %s via stream proxy\n", ipAddress, streamID)
-	return cast.URL(streamURL, ipAddress, "video/mp4", "BUFFERED", appID, meta)
+	streamURL := fmt.Sprintf("http://%s:%d/stream/%s", localIP, t.serverPort, deviceID)
+	log.Printf("[%s] Casting %s via stream proxy\n", deviceID, streamID)
+	return cast.URL(streamURL, device.CastName, "video/mp4", "BUFFERED", appID, meta)
 }
 
 // publishStreamState detects the codec, builds the stream state, and makes it
 // visible to the receiver's /current-stream/ poll. Each call gets a fresh Seq,
 // which tells the receiver to (re)build its player. Used by the initial cast
 // and by recovery.
-func publishStreamState(hlsID, castURL, ipAddress, proxyQuality string, meta *cast.MediaMeta) {
-	hlsDir := filepath.Join(os.TempDir(), "tc-hls", hlsID)
+func publishStreamState(deviceID, castURL, proxyQuality string, meta *cast.MediaMeta) {
+	hlsDir := filepath.Join(os.TempDir(), "tc-hls", deviceID)
 	detectedCodec := detectVideoCodec(hlsDir)
-	log.Printf("[%s] Detected codec: %q", ipAddress, detectedCodec)
+	log.Printf("[%s] Detected codec: %q", deviceID, detectedCodec)
 	state := &streamState{Seq: nextStreamSeq(), URL: castURL, Codec: detectedCodec}
 	if meta != nil {
 		if proxyQuality != "" {
@@ -383,7 +380,7 @@ func publishStreamState(hlsID, castURL, ipAddress, proxyQuality string, meta *ca
 		state.ViewerCount = meta.ViewerCount
 	}
 	currentStreamMu.Lock()
-	currentStreams[hlsID] = state
+	currentStreams[deviceID] = state
 	currentStreamMu.Unlock()
 }
 
@@ -391,9 +388,9 @@ func publishStreamState(hlsID, castURL, ipAddress, proxyQuality string, meta *ca
 // proxy, so the receiver's /current-stream poll sees a "new" stream and rebuilds
 // its MSE player against the still-healthy segment feed. Used to recover from a
 // receiver-side playback stall detected via the heartbeat.
-func forcePlayerRebuild(hlsID string) {
+func forcePlayerRebuild(deviceID string) {
 	currentStreamMu.Lock()
-	if state, ok := currentStreams[hlsID]; ok {
+	if state, ok := currentStreams[deviceID]; ok {
 		state.Seq = nextStreamSeq()
 	}
 	currentStreamMu.Unlock()
@@ -402,8 +399,8 @@ func forcePlayerRebuild(hlsID string) {
 // newestSegmentAge returns how long ago the most recent HLS segment for a device
 // was written, or a large duration if no segments exist yet. Used to tell a
 // receiver-side stall (fresh segments) apart from a pipeline stall (stale ones).
-func newestSegmentAge(hlsID string) time.Duration {
-	hlsDir := filepath.Join(os.TempDir(), "tc-hls", hlsID)
+func newestSegmentAge(deviceID string) time.Duration {
+	hlsDir := filepath.Join(os.TempDir(), "tc-hls", deviceID)
 	segs, _ := filepath.Glob(filepath.Join(hlsDir, "*.m4s"))
 	var newest time.Time
 	for _, seg := range segs {
@@ -421,13 +418,13 @@ func newestSegmentAge(hlsID string) time.Duration {
 // stream written to /tmp/tc-hls/<device>/. The Chromecast fetches the files
 // through our /hls-files/ static server. No CMAF markers in the manifest means
 // the Cast receiver accepts it and ExoPlayer uses HlsMediaSource.
-func startDeviceHLSProxy(streamID, qualityArg, ipAddress string, gen uint64, opts hlsProxyOpts) (resolvedQuality string, err error) {
+func startDeviceHLSProxy(streamID, qualityArg, deviceID string, gen uint64, opts hlsProxyOpts) (resolvedQuality string, err error) {
 	proxyStart := time.Now()
 	streamProxyMu.Lock()
-	killExistingProxy(ipAddress)
+	killExistingProxy(deviceID)
 	streamProxyMu.Unlock()
 
-	hlsDir := filepath.Join(os.TempDir(), "tc-hls", strings.ReplaceAll(ipAddress, ".", "-"))
+	hlsDir := filepath.Join(os.TempDir(), "tc-hls", deviceID)
 	os.RemoveAll(hlsDir)
 	if err = os.MkdirAll(hlsDir, 0755); err != nil {
 		return "", fmt.Errorf("create HLS dir: %w", err)
@@ -480,7 +477,7 @@ func startDeviceHLSProxy(streamID, qualityArg, ipAddress string, gen uint64, opt
 		os.RemoveAll(hlsDir)
 		return "", fmt.Errorf("streamlink start failed: %w", startErr)
 	}
-	log.Printf("[%s] streamlink started (pid %d): %s", ipAddress, slCmd.Process.Pid, strings.Join(slCmd.Args, " "))
+	log.Printf("[%s] streamlink started (pid %d): %s", deviceID, slCmd.Process.Pid, strings.Join(slCmd.Args, " "))
 
 	// Each command has exactly one Wait owner; everything else that needs the
 	// process reaped (kill paths, exit watchers) blocks on the done channel.
@@ -497,7 +494,7 @@ func startDeviceHLSProxy(streamID, qualityArg, ipAddress string, gen uint64, opt
 		os.RemoveAll(hlsDir)
 		return "", fmt.Errorf("ffmpeg start failed: %w", startErr)
 	}
-	log.Printf("[%s] ffmpeg started (pid %d): %s", ipAddress, ffCmd.Process.Pid, strings.Join(ffCmd.Args, " "))
+	log.Printf("[%s] ffmpeg started (pid %d): %s", deviceID, ffCmd.Process.Pid, strings.Join(ffCmd.Args, " "))
 
 	ffDone := make(chan struct{})
 	var ffExitErr error
@@ -520,7 +517,7 @@ func startDeviceHLSProxy(streamID, qualityArg, ipAddress string, gen uint64, opt
 		for scanner.Scan() {
 			line := scanner.Text()
 			if strings.Contains(line, "Opening stream") || strings.Contains(line, "rror") {
-				log.Printf("streamlink [%s]: %s\n", ipAddress, line)
+				log.Printf("streamlink [%s]: %s\n", deviceID, line)
 			}
 			if q := parseStreamQuality(line); q != "unknown" {
 				select {
@@ -533,7 +530,7 @@ func startDeviceHLSProxy(streamID, qualityArg, ipAddress string, gen uint64, opt
 	go func() {
 		scanner := bufio.NewScanner(ffStderr)
 		for scanner.Scan() {
-			log.Printf("ffmpeg [%s]: %s\n", ipAddress, scanner.Text())
+			log.Printf("ffmpeg [%s]: %s\n", deviceID, scanner.Text())
 		}
 	}()
 
@@ -555,10 +552,10 @@ func startDeviceHLSProxy(streamID, qualityArg, ipAddress string, gen uint64, opt
 		if slExited {
 			break
 		}
-		if !isCastGenCurrent(ipAddress, gen) {
+		if !isCastGenCurrent(deviceID, gen) {
 			// A newer cast request has taken over; leave the directory alone.
 			killBoth()
-			return "", fmt.Errorf("cast superseded for %s", ipAddress)
+			return "", fmt.Errorf("cast superseded for %s", deviceID)
 		}
 		if _, statErr := os.Stat(hlsManifest); statErr == nil {
 			segs, _ := filepath.Glob(filepath.Join(hlsDir, "*.m4s"))
@@ -572,19 +569,19 @@ func startDeviceHLSProxy(streamID, qualityArg, ipAddress string, gen uint64, opt
 	if slExited {
 		ffCmd.Process.Kill()
 		<-ffDone
-		if isCastGenCurrent(ipAddress, gen) {
+		if isCastGenCurrent(deviceID, gen) {
 			os.RemoveAll(hlsDir)
 		}
-		return "", fmt.Errorf("streamlink exited during startup for %s: %v", ipAddress, slExitErr)
+		return "", fmt.Errorf("streamlink exited during startup for %s: %v", deviceID, slExitErr)
 	}
 	if segs, _ := filepath.Glob(filepath.Join(hlsDir, "*.m4s")); len(segs) == 0 {
 		killBoth()
 		// Only remove the directory if we still own it — a newer proxy may have
 		// already claimed this path.
-		if isCastGenCurrent(ipAddress, gen) {
+		if isCastGenCurrent(deviceID, gen) {
 			os.RemoveAll(hlsDir)
 		}
-		return "", fmt.Errorf("HLS segments not ready within 15s for %s", ipAddress)
+		return "", fmt.Errorf("HLS segments not ready within 15s for %s", deviceID)
 	}
 
 	// Read whatever quality the streamlink stderr goroutine captured (non-blocking).
@@ -594,30 +591,30 @@ func startDeviceHLSProxy(streamID, qualityArg, ipAddress string, gen uint64, opt
 	}
 
 	streamProxyMu.Lock()
-	streamProxies[ipAddress] = &streamProxy{cmd: slCmd, done: slDone, ffmpegCmd: ffCmd, ffDone: ffDone, hlsDir: hlsDir}
+	streamProxies[deviceID] = &streamProxy{cmd: slCmd, done: slDone, ffmpegCmd: ffCmd, ffDone: ffDone, hlsDir: hlsDir}
 	streamProxyMu.Unlock()
 
 	// Seed the access time so the watchdog counts from first-segment-ready, not from
 	// process start, giving the receiver time to make its first request.
 	hlsAccessMu.Lock()
-	hlsLastAccess[ipAddress] = time.Now()
+	hlsLastAccess[deviceID] = time.Now()
 	hlsAccessMu.Unlock()
 
 	go func() {
 		for {
 			time.Sleep(30 * time.Second)
 			streamProxyMu.Lock()
-			p, ok := streamProxies[ipAddress]
+			p, ok := streamProxies[deviceID]
 			streamProxyMu.Unlock()
 			if !ok || p.cmd != slCmd {
 				return // proxy was replaced or killed
 			}
 			hlsAccessMu.Lock()
-			last := hlsLastAccess[ipAddress]
+			last := hlsLastAccess[deviceID]
 			hlsAccessMu.Unlock()
 			if time.Since(last) > 2*time.Minute {
-				log.Printf("[%s] HLS proxy idle for 2 minutes, stopping\n", ipAddress)
-				killProxy(ipAddress)
+				log.Printf("[%s] HLS proxy idle for 2 minutes, stopping\n", deviceID)
+				killProxy(deviceID)
 				return
 			}
 			segs, _ := filepath.Glob(filepath.Join(hlsDir, "*.m4s"))
@@ -629,7 +626,7 @@ func startDeviceHLSProxy(streamID, qualityArg, ipAddress string, gen uint64, opt
 					}
 				}
 				if age := time.Since(newest); age > 15*time.Second {
-					log.Printf("[%s] WARNING: newest HLS segment is %s old — possible pipeline stall\n", ipAddress, age.Round(time.Second))
+					log.Printf("[%s] WARNING: newest HLS segment is %s old — possible pipeline stall\n", deviceID, age.Round(time.Second))
 				}
 			}
 		}
@@ -639,11 +636,11 @@ func startDeviceHLSProxy(streamID, qualityArg, ipAddress string, gen uint64, opt
 	go func() {
 		<-ffDone
 		streamProxyMu.Lock()
-		p, ok := streamProxies[ipAddress]
+		p, ok := streamProxies[deviceID]
 		current := ok && p.cmd == slCmd
 		streamProxyMu.Unlock()
 		if current {
-			log.Printf("[%s] ffmpeg exited unexpectedly: %v", ipAddress, ffExitErr)
+			log.Printf("[%s] ffmpeg exited unexpectedly: %v", deviceID, ffExitErr)
 			slCmd.Process.Kill()
 		}
 	}()
@@ -652,10 +649,10 @@ func startDeviceHLSProxy(streamID, qualityArg, ipAddress string, gen uint64, opt
 		<-slDone
 		ffCmd.Process.Kill()
 		streamProxyMu.Lock()
-		p, ok := streamProxies[ipAddress]
+		p, ok := streamProxies[deviceID]
 		owned := ok && p.cmd == slCmd
 		if owned {
-			delete(streamProxies, ipAddress)
+			delete(streamProxies, deviceID)
 			os.RemoveAll(hlsDir)
 		}
 		streamProxyMu.Unlock()
@@ -664,8 +661,8 @@ func startDeviceHLSProxy(streamID, qualityArg, ipAddress string, gen uint64, opt
 			// all cleanup — no recovery.
 			return
 		}
-		log.Printf("[%s] streamlink exited unexpectedly: %v", ipAddress, slExitErr)
-		if opts.onUnexpectedExit != nil && isCastGenCurrent(ipAddress, gen) {
+		log.Printf("[%s] streamlink exited unexpectedly: %v", deviceID, slExitErr)
+		if opts.onUnexpectedExit != nil && isCastGenCurrent(deviceID, gen) {
 			// Keep the published stream state: the receiver retries the
 			// (currently 404ing) manifest while we restart the pipeline.
 			nextAttempt := opts.attempt + 1
@@ -675,7 +672,7 @@ func startDeviceHLSProxy(streamID, qualityArg, ipAddress string, gen uint64, opt
 			go opts.onUnexpectedExit(nextAttempt)
 			return
 		}
-		clearStreamState(strings.ReplaceAll(ipAddress, ".", "-"))
+		clearStreamState(deviceID)
 	}()
 
 	return resolvedQuality, nil
@@ -685,11 +682,11 @@ func startDeviceHLSProxy(streamID, qualityArg, ipAddress string, gen uint64, opt
 // port, and starts a new streamlink proxy. It also launches a goroutine that
 // removes the proxy from the map when streamlink exits (i.e. when the
 // Chromecast stops pulling data).
-func startDeviceProxy(streamID, qualityArg, ipAddress string) (int, error) {
+func startDeviceProxy(streamID, qualityArg, deviceID string) (int, error) {
 	streamProxyMu.Lock()
 	defer streamProxyMu.Unlock()
 
-	killExistingProxy(ipAddress)
+	killExistingProxy(deviceID)
 
 	port := allocateProxyPort()
 	cmd, done, err := startProxy(streamID, qualityArg, port)
@@ -697,15 +694,15 @@ func startDeviceProxy(streamID, qualityArg, ipAddress string) (int, error) {
 		return 0, err
 	}
 
-	streamProxies[ipAddress] = &streamProxy{cmd: cmd, done: done, port: port}
+	streamProxies[deviceID] = &streamProxy{cmd: cmd, done: done, port: port}
 
-	go monitorAndKillProxy(cmd, port, ipAddress)
+	go monitorAndKillProxy(cmd, port, deviceID)
 	go func() {
 		<-done
 		streamProxyMu.Lock()
-		if p, ok := streamProxies[ipAddress]; ok && p.cmd == cmd {
-			delete(streamProxies, ipAddress)
-			log.Printf("Proxy for %s exited, port %d released", ipAddress, port)
+		if p, ok := streamProxies[deviceID]; ok && p.cmd == cmd {
+			delete(streamProxies, deviceID)
+			log.Printf("Proxy for %s exited, port %d released", deviceID, port)
 		}
 		streamProxyMu.Unlock()
 	}()
@@ -716,7 +713,7 @@ func startDeviceProxy(streamID, qualityArg, ipAddress string) (int, error) {
 // monitorAndKillProxy waits for the Chromecast to connect to the proxy port,
 // then kills the streamlink process once the connection drops. Streamlink does
 // not exit on client disconnect for live streams, so we have to do this ourselves.
-func monitorAndKillProxy(cmd *exec.Cmd, port int, ipAddress string) {
+func monitorAndKillProxy(cmd *exec.Cmd, port int, deviceID string) {
 	// Wait up to 30s for the Chromecast to establish a connection.
 	connected := false
 	for i := 0; i < 30; i++ {
@@ -727,7 +724,7 @@ func monitorAndKillProxy(cmd *exec.Cmd, port int, ipAddress string) {
 		time.Sleep(time.Second)
 	}
 	if !connected {
-		log.Printf("No connection on port %d after 30s, killing proxy for %s\n", port, ipAddress)
+		log.Printf("No connection on port %d after 30s, killing proxy for %s\n", port, deviceID)
 		cmd.Process.Kill()
 		return
 	}
@@ -738,7 +735,7 @@ func monitorAndKillProxy(cmd *exec.Cmd, port int, ipAddress string) {
 		if !hasActiveConnection(port) {
 			time.Sleep(10 * time.Second)
 			if !hasActiveConnection(port) {
-				log.Printf("Chromecast disconnected from port %d, killing proxy for %s\n", port, ipAddress)
+				log.Printf("Chromecast disconnected from port %d, killing proxy for %s\n", port, deviceID)
 				cmd.Process.Kill()
 				return
 			}
@@ -766,12 +763,12 @@ func hasActiveConnection(port int) bool {
 // that behave differently from the HTML5-based Cast receiver.
 func (t *TwitchEndpoint) StreamProxy(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(strings.TrimRight(r.URL.Path, "/"), "/")
-	deviceIP := parts[len(parts)-1]
+	deviceID := parts[len(parts)-1]
 
 	log.Printf("StreamProxy: %s %s from %s (Range: %q)\n", r.Method, r.URL.Path, r.RemoteAddr, r.Header.Get("Range"))
 
 	streamProxyMu.Lock()
-	proxy, ok := streamProxies[deviceIP]
+	proxy, ok := streamProxies[deviceID]
 	var port int
 	if ok {
 		port = proxy.port
@@ -838,9 +835,9 @@ func (t *TwitchEndpoint) StreamProxy(w http.ResponseWriter, r *http.Request) {
 // killExistingProxy kills any running proxy for the device and cleans up.
 // Must be called with streamProxyMu held. The Wait owner goroutines close the
 // done channels without taking streamProxyMu, so blocking on them here is safe.
-func killExistingProxy(ipAddress string) {
-	if p, ok := streamProxies[ipAddress]; ok {
-		log.Printf("[%s] Killing existing proxy (pid %d)", ipAddress, p.cmd.Process.Pid)
+func killExistingProxy(deviceID string) {
+	if p, ok := streamProxies[deviceID]; ok {
+		log.Printf("[%s] Killing existing proxy (pid %d)", deviceID, p.cmd.Process.Pid)
 		p.cmd.Process.Kill()
 		if p.ffmpegCmd != nil {
 			p.ffmpegCmd.Process.Kill()
@@ -852,30 +849,30 @@ func killExistingProxy(ipAddress string) {
 		if p.hlsDir != "" {
 			os.RemoveAll(p.hlsDir)
 		}
-		delete(streamProxies, ipAddress)
+		delete(streamProxies, deviceID)
 		// Clear the current stream state so the receiver gets a 204 and stops
 		// its HLS polling loop. Without this the receiver keeps requesting
 		// index.m3u8 forever against a directory that no longer exists.
-		clearStreamState(strings.ReplaceAll(ipAddress, ".", "-"))
+		clearStreamState(deviceID)
 	}
 }
 
 // clearStreamState removes the receiver-facing state for a device so its
 // /current-stream/ polls return 204, and prunes session-ID mappings pointing
 // at it so sessionMap stays bounded by active streams.
-func clearStreamState(hlsID string) {
+func clearStreamState(deviceID string) {
 	currentStreamMu.Lock()
-	delete(currentStreams, hlsID)
+	delete(currentStreams, deviceID)
 	currentStreamMu.Unlock()
 	sessionMu.Lock()
 	for sid, id := range sessionMap {
-		if id == hlsID {
+		if id == deviceID {
 			delete(sessionMap, sid)
 		}
 	}
 	sessionMu.Unlock()
 	heartbeatMu.Lock()
-	delete(heartbeats, hlsID)
+	delete(heartbeats, deviceID)
 	heartbeatMu.Unlock()
 }
 
@@ -884,19 +881,19 @@ func clearStreamState(hlsID string) {
 func ShutdownProxies() {
 	streamProxyMu.Lock()
 	ips := make([]string, 0, len(streamProxies))
-	for ip := range streamProxies {
-		ips = append(ips, ip)
+	for deviceID := range streamProxies {
+		ips = append(ips, deviceID)
 	}
 	streamProxyMu.Unlock()
-	for _, ip := range ips {
-		killProxy(ip)
+	for _, deviceID := range ips {
+		killProxy(deviceID)
 	}
 }
 
-func killProxy(ipAddress string) {
+func killProxy(deviceID string) {
 	streamProxyMu.Lock()
 	defer streamProxyMu.Unlock()
-	killExistingProxy(ipAddress)
+	killExistingProxy(deviceID)
 }
 
 // allocateProxyPort returns the lowest port in the proxyBasePort range not
@@ -1090,18 +1087,17 @@ func getLocalIP() (string, error) {
 }
 
 // StopCast kills the HLS proxy for a device. The receiver calls
-// /stop-cast/{hlsID} (e.g. /stop-cast/192-168-1-233) so the device is
+// /stop-cast/{deviceID} (e.g. /stop-cast/livingroom) so the device is
 // identified by path rather than request IP, which nginx would mask.
 func (t *TwitchEndpoint) StopCast(w http.ResponseWriter, r *http.Request) {
-	hlsID := strings.Trim(strings.TrimPrefix(r.URL.Path, "/stop-cast"), "/")
-	if hlsID == "" {
+	deviceID := strings.Trim(strings.TrimPrefix(r.URL.Path, "/stop-cast"), "/")
+	if deviceID == "" {
 		log.Printf("Stop cast request (no device ID)\n")
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	ip := strings.ReplaceAll(hlsID, "-", ".")
-	log.Printf("Stop cast request for %s\n", ip)
-	killProxy(ip)
+	log.Printf("Stop cast request for %s\n", deviceID)
+	killProxy(deviceID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1109,14 +1105,14 @@ func (t *TwitchEndpoint) StopCast(w http.ResponseWriter, r *http.Request) {
 // if nothing is currently casting. The native receiver polls this every 2s to
 // know when to start (or switch) playback.
 func (t *TwitchEndpoint) CurrentStream(w http.ResponseWriter, r *http.Request) {
-	hlsID := strings.TrimPrefix(r.URL.Path, "/current-stream/")
-	if hlsID == "" {
-		http.Error(w, "missing hlsID", http.StatusBadRequest)
+	deviceID := strings.TrimPrefix(r.URL.Path, "/current-stream/")
+	if deviceID == "" {
+		http.Error(w, "missing device ID", http.StatusBadRequest)
 		return
 	}
 	var state streamState
 	currentStreamMu.Lock()
-	current, ok := currentStreams[hlsID]
+	current, ok := currentStreams[deviceID]
 	if ok {
 		state = *current
 	}
@@ -1127,7 +1123,7 @@ func (t *TwitchEndpoint) CurrentStream(w http.ResponseWriter, r *http.Request) {
 	}
 	// Read after the Seq: the offset is stored before Seq is bumped, so a new
 	// Seq never goes out with the old offset.
-	state.AudioOffsetMs = audioOffset(strings.ReplaceAll(hlsID, "-", "."))
+	state.AudioOffsetMs = audioOffset(deviceID)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(state)
 }
@@ -1184,9 +1180,9 @@ func (hb heartbeatPayload) snapshot() string {
 // segment feed still fresh) means the receiver's MSE player has stalled, so we
 // force it to rebuild. Stays unauthenticated — the receiver calls it directly.
 func (t *TwitchEndpoint) ReceiverHeartbeat(w http.ResponseWriter, r *http.Request) {
-	hlsID := strings.TrimPrefix(r.URL.Path, "/receiver-heartbeat/")
-	if hlsID == "" {
-		http.Error(w, "missing hlsID", http.StatusBadRequest)
+	deviceID := strings.TrimPrefix(r.URL.Path, "/receiver-heartbeat/")
+	if deviceID == "" {
+		http.Error(w, "missing device ID", http.StatusBadRequest)
 		return
 	}
 	var hb heartbeatPayload
@@ -1196,45 +1192,44 @@ func (t *TwitchEndpoint) ReceiverHeartbeat(w http.ResponseWriter, r *http.Reques
 	}
 	w.WriteHeader(http.StatusNoContent)
 
-	ip := strings.ReplaceAll(hlsID, "-", ".")
 	for _, e := range hb.Errors {
 		if e = strings.TrimSpace(e); e != "" {
-			log.Printf("[%s] receiver error: %s", ip, e)
+			log.Printf("[%s] receiver error: %s", deviceID, e)
 		}
 	}
 	// Gap jumps are recoveries, not errors — the receiver skipped a hole and kept
 	// playing. Logged so we can see how often/large these are without a rebuild.
 	for _, g := range hb.GapJumps {
 		if g = strings.TrimSpace(g); g != "" {
-			log.Printf("[%s] receiver: %s", ip, g)
+			log.Printf("[%s] receiver: %s", deviceID, g)
 		}
 	}
 
-	checkPlaybackStall(hlsID, ip, hb)
+	checkPlaybackStall(deviceID, hb)
 }
 
 // checkPlaybackStall updates the per-device progress tracker from a heartbeat
 // and forces a player rebuild when the playhead has been frozen too long while
 // segments are still fresh.
-func checkPlaybackStall(hlsID, ip string, hb heartbeatPayload) {
+func checkPlaybackStall(deviceID string, hb heartbeatPayload) {
 	currentStreamMu.Lock()
-	state, ok := currentStreams[hlsID]
+	state, ok := currentStreams[deviceID]
 	currentStreamMu.Unlock()
 	if !ok {
 		// Nothing casting to this device; drop any stale tracker.
 		heartbeatMu.Lock()
-		delete(heartbeats, hlsID)
+		delete(heartbeats, deviceID)
 		heartbeatMu.Unlock()
 		return
 	}
 
 	now := time.Now()
 	heartbeatMu.Lock()
-	hs := heartbeats[hlsID]
+	hs := heartbeats[deviceID]
 	// (Re)seed on a fresh stream, a rebuild we just triggered (Seq bumped), or
 	// while paused — then wait for the next heartbeat before judging progress.
 	if hs == nil || hs.seq != hb.Seq || hb.Seq != state.Seq || hb.Paused {
-		heartbeats[hlsID] = &hbState{seq: state.Seq, lastTime: hb.CurrentTime, advancedAt: now}
+		heartbeats[deviceID] = &hbState{seq: state.Seq, lastTime: hb.CurrentTime, advancedAt: now}
 		heartbeatMu.Unlock()
 		return
 	}
@@ -1252,17 +1247,17 @@ func checkPlaybackStall(hlsID, ip string, hb heartbeatPayload) {
 	}
 	// A stale segment feed is a pipeline problem, not a receiver-side MSE stall —
 	// rebuilding the player wouldn't help, so leave it to the other watchdogs.
-	if age := newestSegmentAge(hlsID); age > segmentFreshThreshold {
+	if age := newestSegmentAge(deviceID); age > segmentFreshThreshold {
 		log.Printf("[%s] playback frozen %s at t=%.1fs but newest segment is %s old — pipeline stall, not rebuilding receiver — %s",
-			ip, stalledFor.Round(time.Second), hb.CurrentTime, age.Round(time.Second), hb.snapshot())
+			deviceID, stalledFor.Round(time.Second), hb.CurrentTime, age.Round(time.Second), hb.snapshot())
 		return
 	}
 	log.Printf("[%s] playback frozen %s at t=%.1fs with fresh segments — forcing receiver rebuild — %s",
-		ip, stalledFor.Round(time.Second), hb.CurrentTime, hb.snapshot())
-	forcePlayerRebuild(hlsID)
+		deviceID, stalledFor.Round(time.Second), hb.CurrentTime, hb.snapshot())
+	forcePlayerRebuild(deviceID)
 }
 
-// ReceiverSession maps a Cast session ID to the hlsID of its device. The
+// ReceiverSession maps a Cast session ID to the ID of its device. The
 // native receiver calls this on startup (using the session ID from CAF) to
 // discover which device it is without relying on request IP.
 func (t *TwitchEndpoint) ReceiverSession(w http.ResponseWriter, r *http.Request) {
@@ -1272,15 +1267,15 @@ func (t *TwitchEndpoint) ReceiverSession(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	sessionMu.Lock()
-	hlsID, ok := sessionMap[sessionID]
+	deviceID, ok := sessionMap[sessionID]
 	sessionMu.Unlock()
 	if !ok {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	log.Printf("[receiver-session] %s → %s\n", sessionID, hlsID)
+	log.Printf("[receiver-session] %s → %s\n", sessionID, deviceID)
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"hlsID": hlsID})
+	json.NewEncoder(w).Encode(map[string]string{"hlsID": deviceID})
 }
 
 // detectVideoCodec runs ffprobe on the fMP4 init segment to return the codec

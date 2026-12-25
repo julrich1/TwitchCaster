@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"sync"
 	"time"
@@ -26,15 +27,32 @@ type device struct {
 	mu   sync.Mutex
 }
 
-func dialDevice(ipAddress string) (*device, error) {
+// dialDevice connects to the device's last known address, and only if that
+// fails asks the network where the device is now.
+func dialDevice(castName string) (*device, error) {
+	if addr, _, ok := lookup(castName); ok {
+		d, err := dialAddr(addr, cachedDialTimeout)
+		if err == nil {
+			return d, nil
+		}
+		log.Printf("[discovery] %s: %v, looking for it again", castName, err)
+	}
+	addr, err := rediscover(castName)
+	if err != nil {
+		return nil, err
+	}
+	return dialAddr(addr, freshDialTimeout)
+}
+
+func dialAddr(addr string, timeout time.Duration) (*device, error) {
 	conn, err := tls.DialWithDialer(
-		&net.Dialer{Timeout: 10 * time.Second},
+		&net.Dialer{Timeout: timeout},
 		"tcp",
-		fmt.Sprintf("%s:8009", ipAddress),
+		addr,
 		&tls.Config{InsecureSkipVerify: true},
 	)
 	if err != nil {
-		return nil, fmt.Errorf("connect to %s: %w", ipAddress, err)
+		return nil, fmt.Errorf("connect to %s: %w", addr, err)
 	}
 	return &device{conn: conn}, nil
 }
@@ -63,15 +81,15 @@ func (s *Session) Close() {
 	s.dev.conn.Close()
 }
 
-// LaunchApp connects to the Chromecast at ipAddress, launches appID, and waits
+// LaunchApp connects to the Chromecast named castName, launches appID, and waits
 // until the app reports ready. Call Load on the returned Session to begin
 // playback, or Close to abandon without loading media.
-func LaunchApp(ipAddress, appID string) (*Session, error) {
+func LaunchApp(castName, appID string) (*Session, error) {
 	if appID == "" {
 		appID = defaultAppID
 	}
 
-	d, err := dialDevice(ipAddress)
+	d, err := dialDevice(castName)
 	if err != nil {
 		return nil, err
 	}
@@ -136,11 +154,11 @@ func (s *Session) Load(url, contentType, streamType string, meta *MediaMeta) err
 	return nil
 }
 
-// loadMedia connects to the Chromecast at ipAddress, launches appID, and sends
+// loadMedia connects to the Chromecast named castName, launches appID, and sends
 // a LOAD command for the given URL. The connection is closed once the LOAD is
 // sent, which does not interrupt playback on the receiver.
-func loadMedia(ipAddress, appID, url, contentType, streamType string, meta *MediaMeta) error {
-	session, err := LaunchApp(ipAddress, appID)
+func loadMedia(castName, appID, url, contentType, streamType string, meta *MediaMeta) error {
+	session, err := LaunchApp(castName, appID)
 	if err != nil {
 		return err
 	}

@@ -48,7 +48,7 @@
   </div>
   <div class="rooms" id="rooms" role="radiogroup" aria-label="Cast to room">
   {{- range .Chromecasts}}
-    <button type="button" class="room" role="radio" aria-checked="false" data-ip="{{.IPAddress}}" data-name="{{.Name}}">
+    <button type="button" class="room" role="radio" aria-checked="false" data-id="{{.ID}}" data-name="{{.Name}}">
       <i class="room-dot" aria-hidden="true"></i>{{.Name}}
     </button>
   {{- end}}

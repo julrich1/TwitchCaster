@@ -20,7 +20,7 @@ const (
 	maxAudioOffsetMs = 1000
 )
 
-// Per-device audio offsets in milliseconds, keyed by Chromecast IP. Positive
+// Per-device audio offsets in milliseconds, keyed by device ID. Positive
 // plays audio later, negative plays it earlier. The receiver applies them by
 // shifting fragment timestamps (see shiftFragment in static/receiver.html).
 var (
@@ -59,25 +59,25 @@ func LoadAudioOffsets() {
 	}
 	avSyncMu.Lock()
 	defer avSyncMu.Unlock()
-	for ip, ms := range saved {
-		audioOffsets[ip] = max(-maxAudioOffsetMs, min(maxAudioOffsetMs, ms))
+	for deviceID, ms := range saved {
+		audioOffsets[deviceID] = max(-maxAudioOffsetMs, min(maxAudioOffsetMs, ms))
 	}
 }
 
-func audioOffset(ip string) int {
+func audioOffset(deviceID string) int {
 	avSyncMu.Lock()
 	defer avSyncMu.Unlock()
-	return audioOffsets[ip]
+	return audioOffsets[deviceID]
 }
 
 // setAudioOffset stores the offset and returns the previous one. The in-memory
 // value applies even if saving fails; the error only means it won't survive a
 // restart.
-func setAudioOffset(ip string, ms int) (previous int, err error) {
+func setAudioOffset(deviceID string, ms int) (previous int, err error) {
 	avSyncMu.Lock()
 	defer avSyncMu.Unlock()
-	previous = audioOffsets[ip]
-	audioOffsets[ip] = ms
+	previous = audioOffsets[deviceID]
+	audioOffsets[deviceID] = ms
 
 	path, err := avSyncPath()
 	if err != nil {
@@ -95,7 +95,7 @@ func setAudioOffset(ip string, ms int) (previous int, err error) {
 	return previous, os.Rename(tmp, path)
 }
 
-// SetAudioOffset handles POST /gui/av-sync/{deviceIP} with an "ms" form value.
+// SetAudioOffset handles POST /gui/av-sync/{deviceID} with an "ms" form value.
 // A change bumps the stream Seq so a playing receiver rebuilds with it.
 func (t *TwitchEndpoint) SetAudioOffset(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -103,8 +103,8 @@ func (t *TwitchEndpoint) SetAudioOffset(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
 		return
 	}
-	ip := strings.TrimPrefix(r.URL.Path, "/gui/av-sync/")
-	if !knownDevice(t.chromecasts, ip) {
+	deviceID := strings.TrimPrefix(r.URL.Path, "/gui/av-sync/")
+	if !knownDevice(t.chromecasts, deviceID) {
 		http.Error(w, "unknown device", http.StatusNotFound)
 		return
 	}
@@ -114,20 +114,20 @@ func (t *TwitchEndpoint) SetAudioOffset(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	previous, err := setAudioOffset(ip, ms)
+	previous, err := setAudioOffset(deviceID, ms)
 	if err != nil {
-		log.Printf("[%s] audio offset not saved, will reset on restart: %v", ip, err)
+		log.Printf("[%s] audio offset not saved, will reset on restart: %v", deviceID, err)
 	}
 	if previous != ms {
-		log.Printf("[%s] audio offset %+dms → %+dms", ip, previous, ms)
-		forcePlayerRebuild(strings.ReplaceAll(ip, ".", "-"))
+		log.Printf("[%s] audio offset %+dms → %+dms", deviceID, previous, ms)
+		forcePlayerRebuild(deviceID)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func knownDevice(devices []models.Chromecast, ip string) bool {
+func knownDevice(devices []models.Chromecast, deviceID string) bool {
 	for _, d := range devices {
-		if d.IPAddress == ip {
+		if d.ID() == deviceID {
 			return true
 		}
 	}

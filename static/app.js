@@ -3,7 +3,7 @@
  * The server answers /gui/cast/ with 200 and an empty body *before* it does any
  * work — the cast runs in a goroutine — so the response says nothing about
  * whether a stream actually started. Confirmation instead comes from polling
- * /current-stream/{ip-with-dashes}, which the Go side publishes only once the
+ * /current-stream/{device-id}, which the Go side publishes only once the
  * pipeline is up and segments exist. That is the earliest honest "the picture
  * is arriving" signal available.
  */
@@ -49,9 +49,9 @@
   // Bumping this cancels any in-flight confirmation poll, so tapping a second
   // card (or Stop) never lets a stale poll overwrite the newer state.
   var castGen = 0;
-  var onAirByIP = {};   // device IP → login currently published for it
-  var offsetByIP = {};  // device IP → audio offset in ms (+ = audio later)
-  var syncTimers = {};  // device IP → pending save, so taps batch into one
+  var onAirByID = {};   // device ID → login currently published for it
+  var offsetByID = {};  // device ID → audio offset in ms (+ = audio later)
+  var syncTimers = {};  // device ID → pending save, so taps batch into one
   var lastProbeAt = 0;
   var errorTimer = null;
 
@@ -64,7 +64,6 @@
   /* ── helpers ─────────────────────────────────────────────────── */
 
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
-  function hlsID(ip) { return ip.replace(/\./g, '-'); }
   // cards() is every card on the page — followed and searched alike — so cast
   // state (sending / on air / error) lands on whichever one was tapped. The
   // finder's text filter only ever applies to localCards().
@@ -78,8 +77,8 @@
     try { if (navigator.vibrate) navigator.vibrate(pattern); } catch (e) { /* unsupported */ }
   }
 
-  function currentStream(ip) {
-    return fetch('/current-stream/' + hlsID(ip), { cache: 'no-store' })
+  function currentStream(id) {
+    return fetch('/current-stream/' + id, { cache: 'no-store' })
       .then(function (res) { return res.ok && res.status !== 204 ? res.json() : null; })
       .catch(function () { return null; });
   }
@@ -88,7 +87,7 @@
 
   function selectRoom(btn) {
     roomButtons().forEach(function (b) { b.setAttribute('aria-checked', String(b === btn)); });
-    try { localStorage.setItem(ROOM_KEY, btn.dataset.ip); } catch (e) { /* private mode */ }
+    try { localStorage.setItem(ROOM_KEY, btn.dataset.id); } catch (e) { /* private mode */ }
     clearTransmitStates();
     syncCastUI();
     applyFilter();
@@ -99,7 +98,7 @@
     if (!buttons.length) return;
     var saved = null;
     try { saved = localStorage.getItem(ROOM_KEY); } catch (e) { /* private mode */ }
-    var match = buttons.filter(function (b) { return b.dataset.ip === saved; })[0];
+    var match = buttons.filter(function (b) { return b.dataset.id === saved; })[0];
     (match || buttons[0]).setAttribute('aria-checked', 'true');
   }
 
@@ -123,15 +122,15 @@
     cards().forEach(function (c) { c.classList.remove('is-sending', 'is-error'); });
   }
 
-  // Rebuilds every piece of cast UI from onAirByIP + the selected room, so the
+  // Rebuilds every piece of cast UI from onAirByID + the selected room, so the
   // same code path serves initial load, a successful cast, Stop, and a refresh.
   function syncCastUI() {
     roomButtons().forEach(function (b) {
-      b.classList.toggle('is-casting', !!onAirByIP[b.dataset.ip]);
+      b.classList.toggle('is-casting', !!onAirByID[b.dataset.id]);
     });
 
     var room = selectedRoom();
-    var login = room ? onAirByIP[room.dataset.ip] : null;
+    var login = room ? onAirByID[room.dataset.id] : null;
 
     cards().forEach(function (c) {
       if (c.classList.contains('is-sending') || c.classList.contains('is-error')) return;
@@ -158,7 +157,7 @@
 
   function renderSync(error) {
     var room = selectedRoom();
-    var ms = (room && offsetByIP[room.dataset.ip]) || 0;
+    var ms = (room && offsetByID[room.dataset.id]) || 0;
     syncValue.textContent = error || (ms
       ? 'Audio ' + Math.abs(ms) + ' ms ' + (ms > 0 ? 'later' : 'earlier') + ' · reset'
       : 'Audio sync: default');
@@ -169,19 +168,19 @@
   function setSync(ms) {
     var room = selectedRoom();
     if (!room) return;
-    var ip = room.dataset.ip;
-    offsetByIP[ip] = Math.max(-SYNC_MAX_MS, Math.min(SYNC_MAX_MS, ms));
+    var id = room.dataset.id;
+    offsetByID[id] = Math.max(-SYNC_MAX_MS, Math.min(SYNC_MAX_MS, ms));
     renderSync();
-    clearTimeout(syncTimers[ip]);
-    syncTimers[ip] = setTimeout(function () {
-      fetch('/gui/av-sync/' + encodeURIComponent(ip), {
+    clearTimeout(syncTimers[id]);
+    syncTimers[id] = setTimeout(function () {
+      fetch('/gui/av-sync/' + encodeURIComponent(id), {
         method: 'POST',
-        body: new URLSearchParams({ ms: offsetByIP[ip] })
+        body: new URLSearchParams({ ms: offsetByID[id] })
       }).then(function (res) {
         if (!res.ok) throw new Error('sync ' + res.status);
-        delete syncTimers[ip];
+        delete syncTimers[id];
       }).catch(function () {
-        delete syncTimers[ip];
+        delete syncTimers[id];
         if (selectedRoom() === room) renderSync('Couldn’t change audio sync');
       });
     }, SYNC_SEND_DELAY_MS);
@@ -189,21 +188,21 @@
 
   function nudgeSync(delta) {
     var room = selectedRoom();
-    if (room) setSync((offsetByIP[room.dataset.ip] || 0) + delta);
+    if (room) setSync((offsetByID[room.dataset.id] || 0) + delta);
   }
 
   // Don't let a poll overwrite a value the user is still tapping in.
-  function noteOffset(ip, stream) {
-    if (!syncTimers[ip]) offsetByIP[ip] = stream.audioOffsetMs || 0;
+  function noteOffset(id, stream) {
+    if (!syncTimers[id]) offsetByID[id] = stream.audioOffsetMs || 0;
   }
 
   function probeRooms() {
     lastProbeAt = Date.now();
     return Promise.all(roomButtons().map(function (b) {
-      return currentStream(b.dataset.ip).then(function (s) {
-        if (s) noteOffset(b.dataset.ip, s);
-        if (s && s.login) onAirByIP[b.dataset.ip] = s.login;
-        else delete onAirByIP[b.dataset.ip];
+      return currentStream(b.dataset.id).then(function (s) {
+        if (s) noteOffset(b.dataset.id, s);
+        if (s && s.login) onAirByID[b.dataset.id] = s.login;
+        else delete onAirByID[b.dataset.id];
       });
     })).then(syncCastUI);
   }
@@ -239,7 +238,7 @@
   function castChannel(login, card) {
     var room = selectedRoom();
     if (!room || !login) return;
-    var ip = room.dataset.ip;
+    var id = room.dataset.id;
     var roomName = room.dataset.name;
     var gen = ++castGen;
 
@@ -256,9 +255,9 @@
 
     // Remember what the device was publishing first: the seq comparison below
     // is what lets a re-cast of the channel already playing there still confirm.
-    currentStream(ip).then(function (before) {
+    currentStream(id).then(function (before) {
       if (gen !== castGen) return;
-      return fetch(CAST_URL + encodeURIComponent(login) + '/' + encodeURIComponent(ip), { cache: 'no-store' })
+      return fetch(CAST_URL + encodeURIComponent(login) + '/' + encodeURIComponent(id), { cache: 'no-store' })
         .then(function (res) {
           if (gen !== castGen) return;
           if (!res.ok) {
@@ -267,7 +266,7 @@
               : 'Cast request failed (' + res.status + ') · tap to retry');
             return;
           }
-          return confirmCast(login, ip, roomName, card, before, gen);
+          return confirmCast(login, id, roomName, card, before, gen);
         }, function () {
           if (gen !== castGen) return;
           failCast(card, roomName, 'Server unreachable · tap to retry');
@@ -275,7 +274,7 @@
     });
   }
 
-  function confirmCast(login, ip, roomName, card, before, gen) {
+  function confirmCast(login, id, roomName, card, before, gen) {
     var deadline = Date.now() + CAST_TIMEOUT_MS;
 
     function tick() {
@@ -286,13 +285,13 @@
       }
       return sleep(POLL_MS).then(function () {
         if (gen !== castGen) return;
-        return currentStream(ip);
+        return currentStream(id);
       }).then(function (s) {
         if (gen !== castGen) return;
         if (s && s.login === login && (!before || s.seq > before.seq)) {
           buzz([12, 55, 12]);
-          onAirByIP[ip] = login;
-          noteOffset(ip, s);
+          onAirByID[id] = login;
+          noteOffset(id, s);
           document.querySelectorAll('.grid').forEach(function (g) { g.classList.remove('is-transmitting'); });
           if (card) setCardState(card, null, '');
           else setManualStatus('');
@@ -309,12 +308,12 @@
     var room = selectedRoom();
     if (!room) return;
     castGen++;                       // cancel any confirmation still polling
-    var ip = room.dataset.ip;
+    var id = room.dataset.id;
     stopBtn.disabled = true;
-    fetch('/stop-cast/' + hlsID(ip), { cache: 'no-store' })
+    fetch('/stop-cast/' + id, { cache: 'no-store' })
       .catch(function () { /* the watchdog will clean up regardless */ })
       .then(function () {
-        delete onAirByIP[ip];
+        delete onAirByID[id];
         stopBtn.disabled = false;
         clearTransmitStates();
         cards().forEach(function (c) { c.classList.remove('is-onair'); });
