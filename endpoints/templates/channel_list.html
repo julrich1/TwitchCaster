@@ -63,6 +63,11 @@
       <span class="sr-only" id="syncToggleLabel">Audio sync</span>
     </button>
     <button type="button" class="stop" id="stopBtn">Stop</button>
+    <div class="volume" id="volume" role="group" aria-label="Volume" hidden>
+      <button type="button" class="avsync-btn" id="volumeDown" aria-label="Volume down">−</button>
+      <span class="volume-value" id="volumeValue" aria-live="polite"></span>
+      <button type="button" class="avsync-btn" id="volumeUp" aria-label="Volume up">+</button>
+    </div>
     <div class="avsync" id="syncPanel" role="group" aria-label="Audio sync" hidden>
       <button type="button" class="avsync-btn" id="syncEarlier" aria-label="Play audio 50 milliseconds earlier">−</button>
       <span class="avsync-value" id="syncValue" aria-live="polite"></span>

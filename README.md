@@ -17,6 +17,12 @@ plain HTTP, but Chrome only offers installation on a secure origin), then use
 Chrome's ⋮ menu → **Add to Home screen** / **Install app**. Android builds a WebAPK
 from it: its own launcher icon, no browser chrome, and no address bar.
 
+### Changing the volume
+
+While something is on air, − / + in the on-air bar change the selected device's
+own volume by 5%. They only appear for devices that let Cast control their volume;
+ones that leave it to the TV or soundbar report it as fixed, so use the remote there.
+
 ### Adjusting audio sync
 
 While something is on air, tap the sliders icon next to Stop to show the audio

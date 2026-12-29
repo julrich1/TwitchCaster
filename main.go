@@ -59,6 +59,7 @@ func main() {
 	http.HandleFunc("/gui/search", session.Protect(twitchEndpoint.SearchChannels))
 	http.HandleFunc(config.Settings.CastURL, session.Protect(twitchEndpoint.CastTwitch))
 	http.HandleFunc("/gui/av-sync/", session.Protect(twitchEndpoint.SetAudioOffset))
+	http.HandleFunc("/gui/volume/", session.Protect(twitchEndpoint.Volume))
 	http.HandleFunc("/stop-cast/", twitchEndpoint.StopCast)
 	http.HandleFunc("/stop-cast", twitchEndpoint.StopCast)
 	http.HandleFunc("/stream-info/", twitchEndpoint.StreamInfo)

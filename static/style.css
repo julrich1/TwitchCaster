@@ -345,6 +345,25 @@ button { font: inherit; color: inherit; }
 .avsync-btn:hover { border-color: var(--purple); }
 .avsync-btn:disabled { opacity: .4; cursor: default; }
 
+/* Only shown for rooms whose device can change its own volume. Its own row on a
+   handset, where it would squeeze out the channel name; inline when there's
+   space. */
+.volume { display: flex; align-items: center; gap: 8px; flex: 1 0 100%; }
+.volume-value {
+  flex: 1;
+  min-width: 96px;
+  text-align: center;
+  color: var(--text);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+@media (min-width: 600px) {
+  .volume { flex: none; order: 1; }
+  .sync-toggle { order: 2; }
+  .stop { order: 3; }
+  .avsync { order: 4; }
+}
+
 .dot {
   width: 6px; height: 6px;
   flex: none;

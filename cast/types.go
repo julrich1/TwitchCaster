@@ -51,12 +51,14 @@ type mediaCustomData struct {
 }
 
 type receiverStatusMsg struct {
-	Type   string         `json:"type"`
-	Status receiverStatus `json:"status"`
+	Type      string         `json:"type"`
+	RequestID int            `json:"requestId"`
+	Status    receiverStatus `json:"status"`
 }
 
 type receiverStatus struct {
 	Applications []application `json:"applications"`
+	Volume       deviceVolume  `json:"volume"`
 }
 
 type application struct {

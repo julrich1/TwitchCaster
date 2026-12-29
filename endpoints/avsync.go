@@ -11,8 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-
-	"twitch-caster/models"
 )
 
 const (
@@ -104,7 +102,7 @@ func (t *TwitchEndpoint) SetAudioOffset(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	deviceID := strings.TrimPrefix(r.URL.Path, "/gui/av-sync/")
-	if !knownDevice(t.chromecasts, deviceID) {
+	if _, ok := findDevice(t.chromecasts, deviceID); !ok {
 		http.Error(w, "unknown device", http.StatusNotFound)
 		return
 	}
@@ -123,13 +121,4 @@ func (t *TwitchEndpoint) SetAudioOffset(w http.ResponseWriter, r *http.Request) 
 		forcePlayerRebuild(deviceID)
 	}
 	w.WriteHeader(http.StatusNoContent)
-}
-
-func knownDevice(devices []models.Chromecast, deviceID string) bool {
-	for _, d := range devices {
-		if d.ID() == deviceID {
-			return true
-		}
-	}
-	return false
 }

@@ -23,6 +23,7 @@
   var SYNC_STEP_MS = 50;
   var SYNC_MAX_MS = 1000;        // matches maxAudioOffsetMs on the server
   var SYNC_SEND_DELAY_MS = 700;  // each change rebuilds the TV's player; batch taps
+  var VOLUME_STEP = 5;           // percentage points per tap
   var ROOM_KEY = 'twitchcaster.room';
 
   var CAST_URL = document.body.dataset.castUrl || '/gui/cast/';
@@ -37,6 +38,10 @@
   var syncEarlier = document.getElementById('syncEarlier');
   var syncLater = document.getElementById('syncLater');
   var syncValue = document.getElementById('syncValue');
+  var volumeEl = document.getElementById('volume');
+  var volumeDown = document.getElementById('volumeDown');
+  var volumeUp = document.getElementById('volumeUp');
+  var volumeValue = document.getElementById('volumeValue');
   var stopBtn = document.getElementById('stopBtn');
   var finderEl = document.getElementById('finder');
   var finderInput = document.getElementById('finderInput');
@@ -56,6 +61,10 @@
   var onAirByID = {};   // device ID → login currently published for it
   var offsetByID = {};  // device ID → audio offset in ms (+ = audio later)
   var syncTimers = {};  // device ID → pending save, so taps batch into one
+  var volumeByID = {};       // device ID → { level, muted, adjustable }
+  var volumePending = {};    // device ID → change tapped in but not yet sent
+  var volumeSending = {};    // device ID → a change is on its way to the device
+  var volumeTaps = {};       // device ID → tap count, to spot outdated reads
   var lastProbeAt = 0;
   var errorTimer = null;
 
@@ -95,6 +104,7 @@
     openSync(false);
     clearTransmitStates();
     syncCastUI();
+    refreshVolume();
     applyFilter();
   }
 
@@ -157,6 +167,80 @@
     onairText.appendChild(where);
     onairEl.hidden = false;
     renderSync();
+    renderVolume();
+  }
+
+  /* ── volume ──────────────────────────────────────────────────── */
+
+  function renderVolume(error) {
+    var room = selectedRoom();
+    var vol = room && volumeByID[room.dataset.id];
+    volumeEl.hidden = !vol || !vol.adjustable;
+    if (volumeEl.hidden) return;
+    volumeValue.textContent = error || (vol.muted ? 'Muted' : 'Volume ' + vol.level + '%');
+    volumeDown.disabled = vol.level <= 0;
+    volumeUp.disabled = vol.level >= 100 && !vol.muted;
+  }
+
+  function volumeRequest(id, options) {
+    return fetch('/gui/volume/' + encodeURIComponent(id), options).then(function (res) {
+      if (!res.ok) throw new Error('volume ' + res.status);
+      return res.json();
+    });
+  }
+
+  // Asks the selected room's device, since the TV's own remote changes it too.
+  function refreshVolume() {
+    var room = selectedRoom();
+    var id = room && room.dataset.id;
+    if (!id || !onAirByID[id] || volumeSending[id]) return;
+    var taps = volumeTaps[id];
+    volumeRequest(id, { cache: 'no-store' }).then(function (vol) {
+      if (volumeTaps[id] !== taps) return;   // changed since we asked
+      volumeByID[id] = vol;
+      renderVolume();
+    }).catch(function () { /* keep what we last knew */ });
+  }
+
+  function nudgeVolume(delta) {
+    var room = selectedRoom();
+    var vol = room && volumeByID[room.dataset.id];
+    if (!vol) return;
+    var id = room.dataset.id;
+    volumeTaps[id] = (volumeTaps[id] || 0) + 1;
+    volumePending[id] = (volumePending[id] || 0) + delta;
+    // Show the result right away; the device's answer corrects it.
+    volumeByID[id] = {
+      level: Math.max(0, Math.min(100, vol.level + delta)),
+      muted: vol.muted && delta < 0,
+      adjustable: true
+    };
+    renderVolume();
+    sendVolume(id);
+  }
+
+  // One request at a time per device: taps made meanwhile add up and go out
+  // together when it returns, so they can't overtake each other.
+  function sendVolume(id) {
+    var delta = volumePending[id];
+    if (volumeSending[id] || !delta) return;
+    volumePending[id] = 0;
+    volumeSending[id] = true;
+    volumeRequest(id, {
+      method: 'POST',
+      body: new URLSearchParams({ delta: delta })
+    }).then(function (vol) {
+      volumeSending[id] = false;
+      if (volumePending[id]) { sendVolume(id); return; }
+      volumeByID[id] = vol;
+      renderVolume();
+    }).catch(function () {
+      volumeSending[id] = false;
+      volumePending[id] = 0;
+      var room = selectedRoom();
+      if (room && room.dataset.id === id) renderVolume('Couldn’t change volume');
+      setTimeout(refreshVolume, 3000);   // back to the real level
+    });
   }
 
   /* ── audio sync ──────────────────────────────────────────────── */
@@ -220,7 +304,10 @@
         if (s && s.login) onAirByID[b.dataset.id] = s.login;
         else delete onAirByID[b.dataset.id];
       });
-    })).then(syncCastUI);
+    })).then(function () {
+      syncCastUI();
+      refreshVolume();
+    });
   }
 
   /* ── casting ─────────────────────────────────────────────────── */
@@ -312,6 +399,7 @@
           if (card) setCardState(card, null, '');
           else setManualStatus('');
           syncCastUI();
+          refreshVolume();
           return;
         }
         return tick();
@@ -649,6 +737,8 @@
   });
 
   stopBtn.addEventListener('click', stopCast);
+  volumeDown.addEventListener('click', function () { nudgeVolume(-VOLUME_STEP); });
+  volumeUp.addEventListener('click', function () { nudgeVolume(VOLUME_STEP); });
   syncEarlier.addEventListener('click', function () { nudgeSync(-SYNC_STEP_MS); });
   syncLater.addEventListener('click', function () { nudgeSync(SYNC_STEP_MS); });
   syncToggle.addEventListener('click', function () { openSync(syncPanel.hidden); });
