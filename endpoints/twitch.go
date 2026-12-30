@@ -433,6 +433,7 @@ func startDeviceHLSProxy(streamID, qualityArg, deviceID string, gen uint64, opts
 
 	slArgs := []string{
 		"--stdout",
+		"--ipv4", // a dead IPv6 route makes playlist fetches hang
 		"--hls-segment-stream-data",
 		"--hls-live-edge=3",
 		"--stream-segment-threads=2",
@@ -914,7 +915,7 @@ func allocateProxyPort() int {
 // name (e.g. "1080p60") for the first available entry in the qualityArg
 // fallback chain (e.g. "best,worst" or "720p60,720p30,best,worst").
 func resolveStream(streamID, qualityArg string, extraArgs ...string) (url, quality string, err error) {
-	args := append(append([]string{"--json"}, extraArgs...), "twitch.tv/"+streamID)
+	args := append(append([]string{"--json", "--ipv4"}, extraArgs...), "twitch.tv/"+streamID)
 	cmd := exec.Command("streamlink", args...)
 	out, err := cmd.Output()
 	if err != nil {
@@ -1008,6 +1009,7 @@ func startProxy(streamID, qualityArg string, port int) (*exec.Cmd, chan struct{}
 	args := []string{
 		"--player-external-http",
 		fmt.Sprintf("--player-external-http-port=%d", port),
+		"--ipv4", // a dead IPv6 route makes playlist fetches hang
 		"--hls-segment-stream-data",
 		"--hls-live-edge=3",
 		"--stream-segment-threads=2",
